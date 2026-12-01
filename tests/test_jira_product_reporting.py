@@ -3,11 +3,14 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from wintermute.jira import findings_to_jira as publisher
+from wintermute.jira import product_publishing
 from wintermute.jira import product_reporting as product
+from wintermute.jira.entity_mapping import resolve_entity_mapping
 from wintermute.jira.lookup_identity import own_lookup_labels, search_by_labels
 
 
@@ -52,8 +55,10 @@ def evidence(source_href, status="NEW", component=COMPONENT, score=9.8, exploit=
     occurrence = {
         "vulnerability": "CVE-2026-12345",
         "project_version_href": source_href,
-        "occurrence_href": source_href + "/occurrences/" + component.rsplit("/", 1)[-1]
-            + "/CVE-2026-12345",
+        "occurrence_href": (
+            source_href + "/occurrences/" + component.rsplit("/", 1)[-1]
+            + "/CVE-2026-12345"
+        ),
         "advisory_href": BASE + "/api/vulnerabilities/CVE-2026-12345",
         "origin_href": source_href + "/origins/test",
         "overall_score": {"status": "known", "value": score},
@@ -115,18 +120,6 @@ def row(version="1.1.0", component=COMPONENT):
 ])
 def test_score_rules(score, exploit, expected):
     assert product.qualifies(score, exploit, settings()) is expected
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def test_responsibility_metadata():
@@ -207,9 +200,7 @@ def test_genuine_duplicate_epics_are_rejected():
 
 
 def test_release_selection_four_releases_two_development_versions():
-    selected, report = select_inventory(
-        ["RELEASED"] * 4 + ["DEVELOPMENT"] * 2
-    )
+    selected, report = select_inventory(["RELEASED"] * 4 + ["DEVELOPMENT"] * 2)
     assert [item["version"] for item in selected] == [
         "1.1.0", "1.1.1", "1.1.2", "1.1.3",
     ]
@@ -286,12 +277,6 @@ def test_create_budget_caps_writes_and_next_run_resumes(tmp_path, monkeypatch):
 
 def test_product_mode_disabled_without_configuration():
     assert product.settings_from({}) is None
-
-# Customer occurrence-based reporting contract
-
-from types import SimpleNamespace
-from wintermute.jira import product_publishing
-from wintermute.jira.entity_mapping import resolve_entity_mapping
 
 
 def select_inventory(phases, policy="True", entity="Example entity"):
@@ -385,41 +370,45 @@ def finding_from(item, selected):
     )
 
 
-def project_occurrences(items):
+def project_occurrences(items, *, marker_client=None, strict=False):
     selected = selected_product()
     report = {}
     findings = [finding_from(item, selected) for item in items]
     rows, _ = product.project_findings(
-        findings, [selected], argparse.Namespace(only_vulnerability=None),
-        settings(), report,
+        findings,
+        [selected],
+        argparse.Namespace(only_vulnerability=None, strict=strict),
+        settings(),
+        report,
+        client=marker_client,
     )
     return rows, report
 
 
 @pytest.mark.parametrize("parent_status", ["IGNORED", "PATCHED"])
-def test_qualifying_child_is_included_independently_of_parent_status(parent_status):
+def test_child_is_included_independently_of_parent_status(parent_status):
     selected = selected_product()
     child_href = BASE + "/api/projects/child/versions/one"
     rows, report = project_occurrences([
         evidence(selected["href"], status=parent_status),
         evidence(child_href, status="NEW"),
     ])
-    assert len(rows) == 1
-    assert rows[0]["source_href"] == child_href
-    assert rows[0]["product_href"] == selected["href"]
-    assert rows[0]["remediation_status"] == "NEW"
+    assert len(rows) == 2
+    assert {item["remediation_status"] for item in rows} == {
+        parent_status, "NEW",
+    }
     assert report["unresolved_product_evidence"] == []
 
 
 @pytest.mark.parametrize("child_status", ["IGNORED", "PATCHED"])
-def test_excluded_child_does_not_suppress_new_direct_occurrence(child_status):
+def test_child_status_is_not_used_as_an_eligibility_filter(child_status):
     selected = selected_product()
     rows, report = project_occurrences([
         evidence(selected["href"], status="NEW"),
         evidence(BASE + "/api/projects/child/versions/one", status=child_status),
     ])
-    assert len(rows) == 1
-    assert rows[0]["source_href"] == selected["href"]
+    assert len(rows) == 2
+    assert {item["remediation_status"] for item in rows} == {"NEW", child_status}
     assert report["unresolved_product_evidence"] == []
 
 
@@ -455,15 +444,15 @@ def test_missing_status_is_not_borrowed_from_another_occurrence():
     assert report["unresolved_product_evidence"][0]["reason"] == "remediation-missing"
 
 
-def test_component_versions_keep_separate_occurrence_decisions():
+def test_component_versions_keep_separate_occurrence_evidence():
     selected = selected_product()
     other = BASE + "/api/components/library/versions/two"
     rows, report = project_occurrences([
         evidence(selected["href"], status="IGNORED"),
         evidence(selected["href"], component=other, status="NEW"),
     ])
-    assert len(rows) == 1
-    assert rows[0]["component_href"] == other
+    assert len(rows) == 2
+    assert {item["component_href"] for item in rows} == {COMPONENT, other}
     assert report["unresolved_product_evidence"] == []
 
 
@@ -475,13 +464,13 @@ def test_conflicting_same_occurrence_evidence_is_rejected():
         project_occurrences([first, second])
 
 
-def test_unknown_exploit_at_lower_score_remains_unresolved():
+def test_unknown_explicit_exploit_at_lower_score_remains_unresolved():
     rows, report = project_occurrences([
         evidence(selected_product()["href"], score=5.0, exploit=None)
     ])
     assert rows == []
     assert report["unresolved_product_evidence"][0]["reason"] == (
-        "exploit availability not provided"
+        "explicit exploit availability not provided"
     )
 
 
@@ -489,13 +478,13 @@ def test_unknown_exploit_at_lower_score_remains_unresolved():
     "UNDER_INVESTIGATION", "NEEDS_REVIEW", "KNOWN_AFFECTED",
     "REMEDIATION_REQUIRED", "IGNORED", "PATCHED",
 ])
-def test_non_new_statuses_are_excluded_by_default(status):
+def test_non_new_statuses_are_not_filtered(status):
     rows, report = project_occurrences([
         evidence(selected_product()["href"], status=status)
     ])
-    assert rows == []
-    assert report["unresolved_product_evidence"] == []
-    assert report["excluded_occurrence_counts"]["remediation-not-selected"] == 1
+    assert len(rows) == 1
+    assert rows[0]["remediation_status"] == status
+    assert report["excluded_occurrence_counts"].get("remediation-not-selected", 0) == 0
 
 
 class FakeJira:
@@ -526,23 +515,34 @@ class FakeJira:
         assert method == "GET", "Unexpected mutation through metadata/search"
         self.calls.append(path)
         if path == "/rest/api/2/serverInfo":
-            return {"deploymentType": "Cloud" if self.deployment == "cloud" else "Data Center"}
+            return {
+                "deploymentType": "Cloud"
+                if self.deployment == "cloud" else "Data Center"
+            }
 
         version = "3" if self.deployment == "cloud" else "2"
         root = f"/rest/api/{version}/issue/createmeta/SEC/issuetypes"
         if path == root:
             key = "issueTypes" if self.deployment == "cloud" else "values"
-            return {key: [{"id": "10001", "name": "Task"}],
-                    "startAt": 0, "total": 1, "isLast": True}
+            return {
+                key: [{"id": "10001", "name": "Task"}],
+                "startAt": 0, "total": 1, "isLast": True,
+            }
         if path == root + "/10001":
             key = "fields" if self.deployment == "cloud" else "values"
-            return {key: copy.deepcopy(self.entity_fields), "startAt": 0,
-                    "total": len(self.entity_fields), "isLast": True}
+            return {
+                key: copy.deepcopy(self.entity_fields),
+                "startAt": 0,
+                "total": len(self.entity_fields),
+                "isLast": True,
+            }
         if path == "/rest/api/3/search/jql":
             return {"issues": copy.deepcopy(self.issues), "isLast": True}
         if path.startswith(("/rest/api/2/issue/SEC-", "/rest/api/3/issue/SEC-")):
             key = path.rsplit("/", 1)[-1]
-            return copy.deepcopy(next(issue for issue in self.issues if issue["key"] == key))
+            return copy.deepcopy(
+                next(issue for issue in self.issues if issue["key"] == key)
+            )
         raise AssertionError(f"Unexpected Jira endpoint: {path}")
 
     def create_issue(self, payload):
@@ -563,8 +563,10 @@ class FakeJira:
         return {}
 
 
-def publish_with_fake(monkeypatch, jira, nodes, root, run, max_create=10,
-                      dry_run=False, sync=False):
+def publish_with_fake(
+    monkeypatch, jira, nodes, root, run, max_create=10,
+    dry_run=False, sync=False,
+):
     monkeypatch.setattr(publisher, "build_jira_client", lambda *args, **kwargs: jira)
     options = argparse.Namespace(
         apply=not dry_run, dry_run=dry_run, max_create=max_create,
@@ -583,7 +585,10 @@ def test_entity_mapping_uses_project_metadata_without_mutating_config(deployment
     before = copy.deepcopy(original)
     nodes = product.build_nodes([row()], original)
     prepared = resolve_entity_mapping(jira, original, nodes, deployment)
-    assert prepared["hierarchy"]["field_mappings"]["entity"]["field_id"] == "customfield_12345"
+    assert (
+        prepared["hierarchy"]["field_mappings"]["entity"]["field_id"]
+        == "customfield_12345"
+    )
     assert original == before
 
 
@@ -648,7 +653,10 @@ def test_description_sync_is_opt_in_and_dry_run_does_not_write(tmp_path, monkeyp
     jira = FakeJira()
     nodes = product.build_nodes([row()], config())
     publish_with_fake(monkeypatch, jira, nodes, tmp_path, "create")
-    task = next(issue for issue in jira.issues if issue["fields"]["issuetype"]["name"] == "Task")
+    task = next(
+        issue for issue in jira.issues
+        if issue["fields"]["issuetype"]["name"] == "Task"
+    )
     task["fields"]["description"] = {"type": "doc", "version": 1, "content": []}
 
     publish_with_fake(monkeypatch, jira, nodes, tmp_path, "no-sync")

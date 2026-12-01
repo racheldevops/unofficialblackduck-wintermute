@@ -26,6 +26,7 @@ from wintermute.jira import findings_hierarchy_plan as hierarchy
 from wintermute.jira import findings_to_jira as publisher
 from wintermute.jira import pipeline_workflow as workflow
 from wintermute.jira.pipeline_lock import PipelineLock
+from wintermute.jira.product_bom_exploit import load_exploit_markers
 from wintermute.jira.product_digest_recency import filter_recent_findings
 from wintermute.jira.product_published_recency import filter_published_findings
 from wintermute.jira.product_publishing import publish, save
@@ -384,22 +385,13 @@ def collection_targets(lineage, products, args, settings, report):
 
 
 def exploit_decision(evidence, settings):
+    """Use explicit advisory evidence only; CVSS maturity is not the marker."""
     exploit = evidence["exploit"]
     if exploit["status"] == "known":
         return exploit["available"], "explicit availability field"
     if exploit["status"] == "invalid-or-conflicting":
         return None, "invalid or conflicting explicit availability"
-
-    field = settings["exploit_maturity_field"]
-    value = exploit["maturity_metrics"].get(field) if field else None
-    if value is None:
-        return None, "exploit availability not provided"
-    normalized = normalize(value)
-    if normalized in settings["exploit_maturity_available_values"]:
-        return True, f"{field}={value}"
-    if normalized in settings["exploit_maturity_unavailable_values"]:
-        return False, f"{field}={value}"
-    return None, f"unmapped {field}={value}"
+    return None, "explicit exploit availability not provided"
 
 
 def qualifies(score, exploit, settings):
@@ -430,12 +422,14 @@ def filter_findings_by_identifier_year(findings, years, report):
     return selected
 
 
-def project_findings(findings, products, args, settings, report):
+def project_findings(findings, products, args, settings, report, *, client=None):
     products_by_href = {product["href"]: product for product in products}
     rows = []
     legacy = set()
     unresolved = []
     exclusions = Counter()
+    marker_cache = {}
+    marker_failures = {}
 
     for finding in findings:
         if args.only_vulnerability and finding.vulnerability != args.only_vulnerability:
@@ -458,14 +452,6 @@ def project_findings(findings, products, args, settings, report):
             if occurrence["vulnerability"] != finding.vulnerability:
                 raise RuntimeError("Occurrence advisory differs from normalized finding")
 
-            status = normalize(occurrence["remediation_status"])
-            if (
-                occurrence["remediation_evidence_status"] == "known"
-                and status not in settings["remediation_statuses"]
-            ):
-                exclusions["remediation-not-selected"] += 1
-                continue
-
             score_data = occurrence["overall_score"]
             if score_data["status"] != "known":
                 unresolved.append({
@@ -474,20 +460,59 @@ def project_findings(findings, products, args, settings, report):
                 })
                 continue
             score = score_data["value"]
+            if (
+                type(score) not in (int, float)
+                or not math.isfinite(score)
+                or not 0 <= score <= 10
+            ):
+                unresolved.append({
+                    "occurrence": occurrence["occurrence_href"],
+                    "reason": "overall-score-invalid",
+                })
+                continue
             if score < settings["exploit_minimum_score"]:
                 exclusions["score-below-minimum"] += 1
                 continue
 
-            exploit, exploit_source = exploit_decision(occurrence, settings)
-            if score < settings["minimum_score"] and exploit is None:
-                unresolved.append({
-                    "occurrence": occurrence["occurrence_href"],
-                    "reason": exploit_source,
-                })
-                continue
+            if score < settings["minimum_score"]:
+                if client is not None:
+                    href = finding.project_version.version_href
+                    if href not in marker_cache and href not in marker_failures:
+                        try:
+                            marker_cache[href] = load_exploit_markers(client, href)
+                        except RuntimeError as error:
+                            if getattr(args, "strict", True):
+                                raise
+                            marker_failures[href] = str(error)
+
+                    if href in marker_failures:
+                        exclusions["exploit-marker-read-failed"] += 1
+                        continue
+
+                    marker = marker_cache[href].get(finding.vulnerability)
+                    exploit = marker if type(marker) is bool else None
+                    exploit_source = "source project-version BOM exploitAvailable"
+                else:
+                    # Allows isolated, offline tests to supply explicit evidence.
+                    # The production pipeline always supplies the client above.
+                    exploit, exploit_source = exploit_decision(occurrence, settings)
+
+                if exploit is None:
+                    unresolved.append({
+                        "occurrence": occurrence["occurrence_href"],
+                        "reason": "BOM exploitAvailable missing or invalid"
+                        if client is not None else exploit_source,
+                    })
+                    continue
+            else:
+                exploit = None
+                exploit_source = "score meets ordinary threshold"
+
             if not qualifies(score, exploit, settings):
                 exclusions["score-exploit-rule"] += 1
                 continue
+
+            status = normalize(occurrence["remediation_status"])
             if occurrence["remediation_evidence_status"] != "known":
                 unresolved.append({
                     "occurrence": occurrence["occurrence_href"],
@@ -529,6 +554,7 @@ def project_findings(findings, products, args, settings, report):
 
     report["unresolved_product_evidence"] = unresolved
     report["excluded_occurrence_counts"] = dict(exclusions)
+    report["exploit_marker_read_failures"] = marker_failures
     unique = {}
     for row in rows:
         identity = (
@@ -782,6 +808,9 @@ def warning_summary(report, failures):
         "excluded_failed_source_versions": len(
             report["excluded_failed_source_versions"]
         ),
+        "exploit_marker_read_failed_source_versions": len(
+            report.get("exploit_marker_read_failures", {})
+        ),
     }
 
 
@@ -976,7 +1005,8 @@ def run(args, config):
                 )
             )
             rows, legacy_labels = project_findings(
-                selected_findings, eligible_products, args, settings, report
+                selected_findings, eligible_products, args, settings, report,
+                client=client,
             )
             save(run_dir / "product-findings.json", rows)
             nodes = build_nodes(rows, prepared)
@@ -999,12 +1029,13 @@ def run(args, config):
             }
 
             unresolved = bool(report["unresolved_product_evidence"])
-            report["evidence_complete"] = not unresolved and not failures
+            marker_errors = bool(report.get("exploit_marker_read_failures"))
+            report["evidence_complete"] = not unresolved and not failures and not marker_errors
             report["unresolved_occurrence_count"] = len(
                 report["unresolved_product_evidence"]
             )
             report["warning_summary"] = warning_summary(report, failures)
-            if failures or unresolved:
+            if failures or unresolved or marker_errors:
                 print(
                     "WARNING: partial Black Duck evidence; "
                     f"summary={json.dumps(report['warning_summary'], sort_keys=True)}. "
@@ -1013,7 +1044,7 @@ def run(args, config):
                     flush=True,
                 )
 
-            if not nodes and (failures or unresolved):
+            if not nodes and (failures or unresolved or marker_errors):
                 raise RuntimeError(
                     "No fully evidenced product findings remain; "
                     "nothing can be published"
@@ -1051,6 +1082,7 @@ def run(args, config):
                 "selection_report": "product-selection.json",
                 "excluded_unresolved_occurrences": unresolved,
                 "published_filter": report.get("published_filter"),
+                "exploit_marker_read_failures": report.get("exploit_marker_read_failures"),
             })
             save(publish_plan_path, publish_plan)
 
@@ -1060,7 +1092,7 @@ def run(args, config):
             status, exit_code, promote = publish_outcome(
                 args,
                 unresolved=unresolved,
-                failures=bool(failures) or published_errors,
+                failures=bool(failures) or published_errors or marker_errors,
             )
             report["status"] = status
             report["promoted_outputs"] = (
